@@ -872,6 +872,17 @@ describe('skill-be let-me-try', () => {
     expect(existsSync(path.join(root, 'skill-be.result.json'))).toBe(false);
   });
 
+  it.each([['-h'], ['help']])('sends %s given as the prompt instead of printing the help', async (
+    prompt,
+  ) => {
+    await makeTry();
+
+    const { code, stdout } = await cli('try', ...base, '--prompt', prompt);
+
+    expect(code).toBe(0);
+    expect(stdout).toContain(`=== baseline ===\nANSWER<${prompt}>\n`);
+  });
+
   it('reads no config file', async () => {
     await makeTry();
     await writeFile(path.join(root, 'skill-be.yaml'), 'not: [valid\n');
@@ -1152,7 +1163,16 @@ describe('usage', () => {
     expect(readme).toContain(`\n\`\`\`\n${stdout}\`\`\`\n`);
   });
 
-  const helps = [['--help'], ['-h'], ['help'], ['run', '--help'], ['try', '--help']];
+  const helps = [
+    ['--help'],
+    ['-h'],
+    ['help'],
+    ['run', '--help'],
+    ['try', '--help'],
+    ['try', '--prompt', 'x', '-h'],
+    // A value never starts with "--", so this is the help, not a prompt.
+    ['try', '--prompt', '--help'],
+  ];
   it.each(helps)('%s prints the usage', async (...a) => {
     const { code, stdout } = await cli(...a);
 

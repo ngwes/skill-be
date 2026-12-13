@@ -203,8 +203,23 @@ export async function main(argv: string[], io: Io): Promise<number> {
   });
 }
 
+/** Every option of any command that takes a value. */
+const VALUE_OPTIONS = new Set(Object.values(SYNTAX).flatMap((syntax) => syntax.options));
+
+/**
+ * True when `--help` or `-h` is an argument of its own, not the value of an option before it
+ * (`--prompt -h` sends "-h"). As in the parser, a value never starts with "--".
+ */
+function asksForHelp(argv: string[]): boolean {
+  return argv.some((arg, i) => {
+    if (arg !== '--help' && arg !== '-h') return false;
+    const option = /^--([^=]+)$/.exec(argv[i - 1] ?? '')?.[1];
+    return option === undefined || !VALUE_OPTIONS.has(option) || arg === '--help';
+  });
+}
+
 function parseArgs(argv: string[]): Args | 'help' {
-  if (argv[0] === 'help' || argv.some((arg) => arg === '--help' || arg === '-h')) return 'help';
+  if (argv[0] === 'help' || asksForHelp(argv)) return 'help';
 
   const [command, ...rest] = argv;
   if (command === undefined) throw new UsageError('no command given');
