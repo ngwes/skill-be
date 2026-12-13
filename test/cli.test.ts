@@ -819,6 +819,312 @@ describe('code tests', () => {
   });
 });
 
+describe('skill-be let-me-try', () => {
+  const TASK = 'Write a function that returns twice the value it is given.';
+  const SKILL = '# A\n\nUse `double(n)`.\n';
+
+  /**
+   * Skill folder `skills/a` and `fake.mjs`, an adapter module that answers `ANSWER<prompt>`, and
+   * fails the with-skill call of the model `fail-with-skill`.
+   */
+  async function makeTry(): Promise<void> {
+    await writeSkill('a', SKILL, false);
+    await writeFile(
+      path.join(root, 'fake.mjs'),
+      [
+        'export default async (prompt, ctx) => {',
+        "  if (ctx.settings.id === 'fail-with-skill' && prompt.includes('LIBRARY DOCS')) {",
+        "    throw new Error('fake model is down');",
+        '  }',
+        '  return `ANSWER<${prompt}>\\n`;',
+        '};',
+        '',
+      ].join('\n'),
+    );
+  }
+
+  const base = ['--skill', 'skills/a', '--adapter', './fake.mjs', '--model', 'fake-model'];
+  // The default template, filled: written out here so a change to it shows in this test.
+  const withSkillPrompt = [
+    'You have access to the following library. Use its APIs when writing the code.',
+    '',
+    '--- LIBRARY DOCS ---',
+    SKILL,
+    '--- END LIBRARY DOCS ---',
+    '',
+    `Task: ${TASK}`,
+  ].join('\n');
+
+  it('prints the baseline and the with-skill answers and writes nothing', async () => {
+    await makeTry();
+
+    const { code, stdout, stderr } = await cli('let-me-try', ...base, '--prompt', TASK);
+
+    expect(code).toBe(0);
+    const shown = path.join('skills', 'a', 'SKILL.md');
+    expect(stdout).toBe(
+      `skill-be let-me-try: ./fake.mjs (fake-model), skill a (${shown})\n\n` +
+        `=== baseline ===\nANSWER<${TASK}>\n\n` +
+        `=== with skill ===\nANSWER<${withSkillPrompt}>\n`,
+    );
+    expect(stderr).not.toContain('ANSWER');
+    expect(existsSync(path.join(root, '.skill-be'))).toBe(false);
+    expect(existsSync(path.join(root, 'skill-be.result.json'))).toBe(false);
+  });
+
+  it('reads no config file', async () => {
+    await makeTry();
+    await writeFile(path.join(root, 'skill-be.yaml'), 'not: [valid\n');
+
+    const { code } = await cli('let-me-try', ...base, '--prompt', TASK);
+
+    expect(code).toBe(0);
+  });
+
+  it('reads the prompt from --prompt-file', async () => {
+    await makeTry();
+    await mkdir(path.join(root, 'prompts'));
+    await writeFile(path.join(root, 'prompts', 'task.txt'), `${TASK}\nOn two lines.`);
+
+    const { code, stdout } = await cli('let-me-try', ...base, '--prompt-file', 'prompts/task.txt');
+
+    expect(code).toBe(0);
+    expect(stdout).toContain(`=== baseline ===\nANSWER<${TASK}\nOn two lines.>\n`);
+    expect(stdout).toContain(`Task: ${TASK}\nOn two lines.>\n`);
+  });
+
+  it('takes a prompt that starts with -- as --prompt=', async () => {
+    await makeTry();
+
+    const { code, stdout } = await cli('let-me-try', ...base, '--prompt=--version of this');
+
+    expect(code).toBe(0);
+    expect(stdout).toContain('=== baseline ===\nANSWER<--version of this>\n');
+  });
+
+  it('try behaves as let-me-try', async () => {
+    await makeTry();
+
+    const long = await cli('let-me-try', ...base, '--prompt', TASK);
+    const short = await cli('try', ...base, '--prompt', TASK);
+
+    expect(short).toEqual(long);
+  });
+
+  it('writes --out instead of stdout, creating its folder', async () => {
+    await makeTry();
+
+    const { code, stdout, stderr } = await cli(
+      'let-me-try',
+      ...base,
+      '--prompt',
+      TASK,
+      '--out',
+      'tries/first.txt',
+    );
+
+    expect(code).toBe(0);
+    expect(stdout).toBe('');
+    const written = await readFile(path.join(root, 'tries', 'first.txt'), 'utf8');
+    expect(written).toContain(`=== baseline ===\nANSWER<${TASK}>\n`);
+    expect(stderr).toContain(path.join('tries', 'first.txt'));
+  });
+
+  it('writes JSON with --json', async () => {
+    await makeTry();
+
+    const { code, stdout } = await cli('let-me-try', ...base, '--prompt', TASK, '--json');
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({
+      adapter: './fake.mjs',
+      model: 'fake-model',
+      provider: null,
+      skill: path.join(root, 'skills', 'a', 'SKILL.md'),
+      prompt: TASK,
+      baseline: [{ answer: `ANSWER<${TASK}>\n` }],
+      withSkill: [{ answer: `ANSWER<${withSkillPrompt}>\n` }],
+    });
+  });
+
+  it('passes --provider to the adapter as its provider setting', async () => {
+    await makeTry();
+    await writeFile(
+      path.join(root, 'provider.mjs'),
+      'export default async (prompt, ctx) => `provider=${ctx.settings.provider}`;\n',
+    );
+
+    const { stdout } = await cli(
+      'let-me-try',
+      ...base.slice(0, 2),
+      '--adapter',
+      './provider.mjs',
+      '--model',
+      'm',
+      '--provider',
+      'anthropic',
+      '--prompt',
+      TASK,
+    );
+
+    expect(stdout).toContain('=== baseline ===\nprovider=anthropic\n');
+    expect(stdout.split('\n')[0]).toContain('(m, provider anthropic)');
+  });
+
+  it('prints a section per rep with --reps', async () => {
+    await makeTry();
+
+    const { code, stdout } = await cli('let-me-try', ...base, '--prompt', TASK, '--reps', '2');
+
+    expect(code).toBe(0);
+    const headers = stdout.split('\n').filter((line) => line.startsWith('==='));
+    expect(headers).toEqual([
+      '=== baseline 1/2 ===',
+      '=== baseline 2/2 ===',
+      '=== with skill 1/2 ===',
+      '=== with skill 2/2 ===',
+    ]);
+  });
+
+  it('exits 1 when a call fails, with its error in its section, keeping the other', async () => {
+    await makeTry();
+    const argv = ['--skill', 'skills/a', '--adapter', './fake.mjs', '--model', 'fail-with-skill'];
+
+    const { code, stdout } = await cli('let-me-try', ...argv, '--prompt', TASK);
+
+    expect(code).toBe(1);
+    expect(stdout).toContain(`=== baseline ===\nANSWER<${TASK}>\n`);
+    expect(stdout).toContain('=== with skill ===\n[ERROR: fake model is down]\n');
+  });
+
+  it('exits 1 and still writes --out when a call fails', async () => {
+    await makeTry();
+    const argv = ['--skill', 'skills/a', '--adapter', './fake.mjs', '--model', 'fail-with-skill'];
+
+    const { code, stdout } = await cli('let-me-try', ...argv, '--prompt', TASK, '--out', 'o.txt');
+
+    expect(code).toBe(1);
+    expect(stdout).toBe('');
+    const written = await readFile(path.join(root, 'o.txt'), 'utf8');
+    expect(written).toContain('[ERROR: fake model is down]');
+  });
+
+  it.each([
+    [[...base], 'needs a prompt'],
+    [[...base, '--prompt', 'a', '--prompt-file', 'p.txt'], 'not both'],
+    [base.slice(2).concat('--prompt', TASK), 'needs --skill'],
+    [base.slice(0, 4).concat('--prompt', TASK), 'needs --model'],
+    [[...base, '--prompt', TASK, 'a'], 'takes no skill names'],
+    [[...base, '--prompt', TASK, '--timeout', '0'], '--timeout must be a positive integer'],
+    [[...base, '--prompt', TASK, '--timeout', 'soon'], '--timeout must be a positive integer'],
+    [[...base, '--prompt', TASK, '--reps', '0'], '--reps must be a positive integer'],
+    [[...base, '--prompt', ''], 'the prompt is empty'],
+    [[...base, '--prompt', TASK, '--config', 'x.yaml'], 'unknown option --config'],
+    [[...base, '--prompt', '--json'], '--prompt needs a value'],
+  ])('%j exits 2', async (argv, message) => {
+    await makeTry();
+
+    const { code, stdout, stderr } = await cli('let-me-try', ...argv);
+
+    expect(code).toBe(2);
+    expect(stdout).toBe('');
+    expect(stderr).toContain(message);
+    expect(stderr).toContain('skill-be --help');
+  });
+
+  it('exits 2 when the skill folder has no SKILL.md', async () => {
+    await makeTry();
+    await mkdir(path.join(root, 'skills', 'empty'));
+
+    const { code, stderr } = await cli(
+      'let-me-try',
+      ...base.slice(2),
+      '--skill',
+      'skills/empty',
+      '--prompt',
+      TASK,
+    );
+
+    expect(code).toBe(2);
+    expect(stderr).toContain(path.join(root, 'skills', 'empty', 'SKILL.md'));
+  });
+
+  it('exits 2 when the prompt file cannot be read', async () => {
+    await makeTry();
+
+    const { code, stderr } = await cli('let-me-try', ...base, '--prompt-file', 'missing.txt');
+
+    expect(code).toBe(2);
+    expect(stderr).toContain(path.join(root, 'missing.txt'));
+  });
+
+  it('exits 2 for an unknown adapter', async () => {
+    await makeTry();
+
+    const { code, stderr } = await cli(
+      'let-me-try',
+      ...base.slice(0, 2),
+      '--adapter',
+      'no-such-adapter',
+      '--model',
+      'm',
+      '--prompt',
+      TASK,
+    );
+
+    expect(code).toBe(2);
+    expect(stderr).toContain('unknown adapter "no-such-adapter"');
+  });
+
+  it('exits 2 when the CLI cannot start', { timeout: 30_000 }, async () => {
+    await makeTry();
+    const empty = path.join(root, 'empty-path');
+    await mkdir(empty);
+    vi.stubEnv('PATH', empty);
+
+    const { code, stdout, stderr } = await cli(
+      'let-me-try',
+      ...base.slice(0, 2),
+      '--model',
+      'claude-sonnet-5-5',
+      '--prompt',
+      TASK,
+    );
+
+    expect(code).toBe(2);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('could not start');
+  });
+
+  it('writes nothing once told to stop', async () => {
+    await makeTry();
+    const stopped = new AbortController();
+    stopped.abort();
+    let stdout = '';
+
+    const code = await main(['let-me-try', ...base, '--prompt', TASK, '--out', 'o.txt'], {
+      stdout: { write: (text: string) => (stdout += text) },
+      stderr: { write: () => {} },
+      cwd: root,
+      signal: stopped.signal,
+    });
+
+    expect(code).toBe(130);
+    expect(stdout).toBe('');
+    expect(existsSync(path.join(root, 'o.txt'))).toBe(false);
+  });
+
+  it('is in the help, with its alias and options', async () => {
+    const { stdout } = await cli('--help');
+
+    expect(stdout).toContain('let-me-try (alias: try)');
+    for (const option of ['--skill', '--model', '--adapter', '--provider', '--prompt-file']) {
+      expect(stdout).toContain(option);
+    }
+    for (const option of ['--timeout', '--out', '--json']) expect(stdout).toContain(option);
+  });
+});
+
 describe('usage', () => {
   it('--keep-deps is rejected by verify', async () => {
     const { code, stderr } = await cli('verify', '--keep-deps');
@@ -836,7 +1142,17 @@ describe('usage', () => {
     );
   });
 
-  const helps = [['--help'], ['-h'], ['help'], ['run', '--help']];
+  it('is the help the README shows', async () => {
+    const { stdout } = await cli('--help');
+    const readme = (await readFile(new URL('../README.md', import.meta.url), 'utf8')).replace(
+      /\r\n/g,
+      '\n',
+    );
+
+    expect(readme).toContain(`\n\`\`\`\n${stdout}\`\`\`\n`);
+  });
+
+  const helps = [['--help'], ['-h'], ['help'], ['run', '--help'], ['try', '--help']];
   it.each(helps)('%s prints the usage', async (...a) => {
     const { code, stdout } = await cli(...a);
 
