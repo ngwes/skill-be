@@ -1,3 +1,15 @@
+# [1.6.0](https://github.com/ngwes/skill-be/compare/v1.5.0...v1.6.0) (2026-12-13)
+
+
+### Bug Fixes
+
+* send -h as the prompt when it is the value of --prompt ([a5f26a6](https://github.com/ngwes/skill-be/commit/a5f26a6e710db8ad3b093f0f1a1802eb3a883528))
+
+
+### Features
+
+* try one prompt with and without a skill from the command line (Closes [#53](https://github.com/ngwes/skill-be/issues/53)) ([8c71f1a](https://github.com/ngwes/skill-be/commit/8c71f1a91308e3b2dfc6a29393e298c98df2cb78))
+
 # [1.5.0](https://github.com/ngwes/skill-be/compare/v1.4.1...v1.5.0) (2026-11-07)
 
 
