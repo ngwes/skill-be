@@ -140,7 +140,7 @@ function select(skills: Skill[], only: string[], skillsDir: string): Skill[] {
 }
 
 /** The file's text without a byte order mark, or none when there is no such file. */
-function readIfPresent(file: string): Promise<Option<string>> {
+export function readIfPresent(file: string): Promise<Option<string>> {
   return TryAsync.runAsync(() => readFile(file, 'utf8')).match(
     (text) => Option.some(text.replace(/^﻿/, '')),
     (error) => {

@@ -43,7 +43,7 @@ The usual workflow:
 4. Run `skill-be verify` in CI. It makes no model call and needs no key: it fails if a skill changed since its last run or was not READY.
 
 <!-- docs-site:skip-start -->
-Contents: [Install](#install) · [Example: test a skill end to end](#example-test-a-skill-end-to-end) · [Example: test a skill without code](#example-test-a-skill-without-code) · [Configuration](#configuration) · [Adapters](#adapters) · [Commands](#commands) · [The release gate](#the-release-gate) · [Grading](#grading) · [Workflows](#workflows) · [Result file](#result-file) · [Checks](#checks) · [Triage](#triage) · [Writing evals](#writing-evals) · [Code tests](#code-tests) · [Related tools](#related-tools) · [Contributing](#contributing) · [License](#license)
+Contents: [Install](#install) · [Example: test a skill end to end](#example-test-a-skill-end-to-end) · [Example: test a skill without code](#example-test-a-skill-without-code) · [Configuration](#configuration) · [Adapters](#adapters) · [Commands](#commands) · [The release gate](#the-release-gate) · [Grading](#grading) · [Workflows](#workflows) · [Result file](#result-file) · [Checks](#checks) · [Triage](#triage) · [Try a prompt](#try-a-prompt) · [Writing evals](#writing-evals) · [Code tests](#code-tests) · [Related tools](#related-tools) · [Contributing](#contributing) · [License](#license)
 <!-- docs-site:skip-end -->
 
 ## Install
@@ -1073,19 +1073,32 @@ Commands:
   check              Runs the typecheck and coverage checks, and parses the code tests.
   triage [skill...]  Proposes a classification for each failing criterion or code test of the
                      latest run. Never blocks.
+  let-me-try (alias: try)
+                     Sends one prompt to a model twice, alone and with a skill, and prints both
+                     answers. Reads no config, grades nothing and writes no results.
 
 Options:
   --config <path>    The config file (default: ./skill-be.yaml)
-  --reps <n>         run: generations per arm per scenario, instead of the config's
+  --reps <n>         run: generations per arm per scenario, instead of the config's;
+                     let-me-try: answers per arm (default: 1)
   --concurrency <n>  run: model calls in flight at once, instead of the config's
   --html             run: also writes results.html beside summary.json, with every answer
   --keep-deps        run, triage: keeps the installed test packages in .skill-be/deps for the next run
   --below <pct>      triage: also triage criteria that scored under pct% with the skill
   --samples <n>      triage: fresh with-skill samples per failing criterion (default: 2)
+  --skill <folder>   let-me-try: the folder holding the SKILL.md (required)
+  --model <id>       let-me-try: the model's id (required)
+  --adapter <name>   let-me-try: a built-in adapter or a path to one (default: claude-cli)
+  --provider <name>  let-me-try: the provider setting, for pi-cli and opencode-cli
+  --prompt <text>    let-me-try: the prompt; --prompt-file <path> reads it from a file instead
+  --timeout <s>      let-me-try: seconds per model call (default: 120)
+  --out <file>       let-me-try: writes the answers to the file instead of stdout
+  --json             let-me-try: writes the answers as JSON
   -h, --help         Shows this help
 
 Exit codes: 0 when every skill is READY and every blocking check passes, 1 when anything
-blocks, 2 for a usage or config error.
+blocks, 2 for a usage or config error. let-me-try: 0 when every call answered, 1 when one
+failed, 2 for a usage or config error.
 ```
 
 A skill folder with no eval file is skipped with a warning (`warning: skill "x" has no eval file`) by every command. Naming a skill that has no `SKILL.md` is a config error. Options take `--name value` or `--name=value`.
@@ -1100,9 +1113,9 @@ A run makes, per skill, `scenarios x models x reps x 2` generations (two arms), 
 
 | Code | Meaning |
 |---|---|
-| `0` | Success: every skill READY and every blocking check passing (`run`, `verify`, `check`), `triage` finished, or `--help` |
-| `1` | A skill is NOT READY, `verify` found a problem with the result file, or a blocking check failed. An unexpected crash also exits 1, with its stack on stderr |
-| `2` | A usage or config error: unknown command or option, a missing or invalid config or eval file, an unknown skill name, no skill with both a `SKILL.md` and an eval file, a broken result file, a misconfigured check or adapter (an `apiKeyEnv` variable unset in CI, missing `provider`, bad `thinking`, unknown adapter), a model or grader CLI that cannot start (not installed, a wrong `bin` or `run`), code tests that cannot be set up (a test file that matches no scenario, a missing package list, an install that fails, a test file that throws when it loads), or `triage` with no earlier run |
+| `0` | Success: every skill READY and every blocking check passing (`run`, `verify`, `check`), `triage` finished, every `let-me-try` call answered, or `--help` |
+| `1` | A skill is NOT READY, `verify` found a problem with the result file, a blocking check failed, or a `let-me-try` call failed (the other answers are still written). An unexpected crash also exits 1, with its stack on stderr |
+| `2` | A usage or config error: unknown command or option, a missing or invalid config or eval file, an unknown skill name, no skill with both a `SKILL.md` and an eval file, a broken result file, a misconfigured check or adapter (an `apiKeyEnv` variable unset in CI, missing `provider`, bad `thinking`, unknown adapter), a model or grader CLI that cannot start (not installed, a wrong `bin` or `run`), code tests that cannot be set up (a test file that matches no scenario, a missing package list, an install that fails, a test file that throws when it loads), `triage` with no earlier run, or `let-me-try` without `--skill`, `--model` or a prompt, with both `--prompt` and `--prompt-file`, or with a skill folder that has no `SKILL.md` |
 | `130` | Interrupted by SIGINT (Ctrl+C) |
 | `143` | Terminated by SIGTERM |
 
@@ -1396,6 +1409,46 @@ Triage: 1 failure(s)
   money [split-the-bill] claude-sonnet-5-5 "The shares it returns always add up exactly to the total": grader error — the samples split with allocate, whose shares always add up to the total
 Report: .skill-be/results/2026-10-31T16-20-05-112Z/triage-2026-10-31T16-23-40-518Z.md
 ```
+
+## Try a prompt
+
+`skill-be let-me-try`, or `skill-be try`, sends one prompt to a model twice, alone (baseline) and with a skill, and prints both answers. It needs no `skill-be.yaml` and no eval file: everything is given on the command line. Use it to see what a skill changes before writing a scenario for it.
+
+```sh
+npx skill-be try --skill skills/money --model claude-sonnet-5-5 --prompt "Split 100 EUR between three people."
+```
+
+```
+skill-be let-me-try: claude-cli (claude-sonnet-5-5), skill money (skills/money/SKILL.md)
+
+=== baseline ===
+<the answer without the skill>
+
+=== with skill ===
+<the answer with the skill>
+```
+
+- `--skill` is the folder that holds the `SKILL.md`, and `--model` the model's id; both are required. `--adapter` picks the adapter (default `claude-cli`; a path names [your own](#your-own-adapter), resolved against the working directory) and `--provider` sets the `provider` setting of `pi-cli` and `opencode-cli`. Other adapter settings (`bin`, `apiKeyEnv`, `thinking`) cannot be given here.
+- The prompts are the ones `run` sends for a scenario with this task and no output contract: the task alone, and the task inside the default `withSkillTemplate` ([Configuration](#configuration)). The calls go through the same adapters, with the same isolation.
+- `--reps <n>` asks for n answers per arm, in sections `=== baseline 1/3 ===` and so on, every baseline first. `--timeout <s>` gives each call that many seconds (default 120). The calls run two at a time, so the two arms of a rep run side by side.
+- A call that fails puts `[ERROR: <why>]` in its section; the other answers are still written, and the exit code is 1. A config error, such as an unknown adapter, a folder without `SKILL.md` or a CLI that cannot start, exits with 2 before any answer is written.
+- `--out <file>` writes the answers to that file instead of stdout, creating its folder. `--json` writes them as JSON, an object with the call and one entry per rep and arm:
+
+```json
+{
+  "adapter": "claude-cli",
+  "model": "claude-sonnet-5-5",
+  "provider": null,
+  "skill": "/home/me/project/skills/money/SKILL.md",
+  "prompt": "Split 100 EUR between three people.",
+  "baseline": [{ "answer": "..." }],
+  "withSkill": [{ "error": "claude-cli (claude-sonnet-5-5) timed out after 120s" }]
+}
+```
+
+Progress and errors go to stderr. Nothing is graded, and nothing is written under `.skill-be/` or to the result file.
+
+The prompt is `--prompt <text>` or the content of `--prompt-file <path>`, exactly one of the two. A prompt that starts with `--` is written `--prompt=--…`. Put a prompt of several lines in a file: on Windows, `npx skill-be` and `node_modules/.bin/skill-be.cmd` go through npm's `.cmd` shim, and cmd.exe ends the command line at the first line break, so the rest of the prompt and every option after it are dropped without an error.
 
 ## Writing evals
 

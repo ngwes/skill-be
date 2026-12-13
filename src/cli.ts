@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * The `skill-be` command: `run`, `verify`, `check` and `triage`. `main` returns the exit code: 0
- * when every skill is READY and every blocking check passes, 1 when anything blocks, 2 for a
- * usage or config error. Only the entry point at the bottom exits the process.
+ * The `skill-be` command: `run`, `verify`, `check`, `triage` and `let-me-try`. `main` returns the
+ * exit code: 0 when every skill is READY and every blocking check passes, 1 when anything blocks,
+ * 2 for a usage or config error. Only the entry point at the bottom exits the process.
  */
 
 import { realpathSync } from 'node:fs';
@@ -22,6 +22,7 @@ import { loadConfig } from './config.js';
 import { skillFingerprint } from './fingerprint.js';
 import { evaluateGate, type GateVerdict } from './gate.js';
 import { renderHtml } from './html-report.js';
+import { failedCalls, letMeTry, renderJson, renderText } from './let-me-try.js';
 import { killActiveChildren } from './process.js';
 import { renderReport, toSummary } from './report.js';
 import {
@@ -34,9 +35,9 @@ import {
   type SkillEntry,
 } from './result-file.js';
 import { modelLabels, resultsTimestamp, runSkill, type SkillRun } from './runner.js';
-import { loadSuites } from './suite.js';
+import { loadSuites, readIfPresent } from './suite.js';
 import { triage, type TriageOptions } from './triage.js';
-import { ConfigError, type Config, type SkillSuite } from './types.js';
+import { ConfigError, type AdapterSettings, type Config, type SkillSuite } from './types.js';
 
 export type Writer = { write(text: string): unknown };
 
@@ -64,19 +65,32 @@ Commands:
   check              Runs the typecheck and coverage checks, and parses the code tests.
   triage [skill...]  Proposes a classification for each failing criterion or code test of the
                      latest run. Never blocks.
+  let-me-try (alias: try)
+                     Sends one prompt to a model twice, alone and with a skill, and prints both
+                     answers. Reads no config, grades nothing and writes no results.
 
 Options:
   --config <path>    The config file (default: ./skill-be.yaml)
-  --reps <n>         run: generations per arm per scenario, instead of the config's
+  --reps <n>         run: generations per arm per scenario, instead of the config's;
+                     let-me-try: answers per arm (default: 1)
   --concurrency <n>  run: model calls in flight at once, instead of the config's
   --html             run: also writes results.html beside summary.json, with every answer
   --keep-deps        run, triage: keeps the installed test packages in .skill-be/deps for the next run
   --below <pct>      triage: also triage criteria that scored under pct% with the skill
   --samples <n>      triage: fresh with-skill samples per failing criterion (default: 2)
+  --skill <folder>   let-me-try: the folder holding the SKILL.md (required)
+  --model <id>       let-me-try: the model's id (required)
+  --adapter <name>   let-me-try: a built-in adapter or a path to one (default: claude-cli)
+  --provider <name>  let-me-try: the provider setting, for pi-cli and opencode-cli
+  --prompt <text>    let-me-try: the prompt; --prompt-file <path> reads it from a file instead
+  --timeout <s>      let-me-try: seconds per model call (default: 120)
+  --out <file>       let-me-try: writes the answers to the file instead of stdout
+  --json             let-me-try: writes the answers as JSON
   -h, --help         Shows this help
 
 Exit codes: 0 when every skill is READY and every blocking check passes, 1 when anything
-blocks, 2 for a usage or config error.
+blocks, 2 for a usage or config error. let-me-try: 0 when every call answered, 1 when one
+failed, 2 for a usage or config error.
 `;
 
 /** A mistake on the command line (exit code 2, with a pointer to the help). */
@@ -84,7 +98,7 @@ class UsageError extends Error {
   override name = 'UsageError';
 }
 
-type CommandName = 'run' | 'verify' | 'check' | 'triage';
+type CommandName = 'run' | 'verify' | 'check' | 'triage' | 'let-me-try';
 
 type Args = {
   command: CommandName;
@@ -102,7 +116,25 @@ const SYNTAX: Record<CommandName, { options: string[]; flags: string[]; skills: 
   verify: { options: ['config'], flags: [], skills: false },
   check: { options: ['config'], flags: [], skills: false },
   triage: { options: ['config', 'below', 'samples'], flags: ['keep-deps'], skills: true },
+  'let-me-try': {
+    options: [
+      'skill',
+      'model',
+      'adapter',
+      'provider',
+      'prompt',
+      'prompt-file',
+      'reps',
+      'timeout',
+      'out',
+    ],
+    flags: ['json'],
+    skills: false,
+  },
 };
+
+/** Other names of a command: the same syntax and the same handler. */
+const ALIASES: Record<string, CommandName> = { try: 'let-me-try' };
 
 /** What a command prints with and where it is run from. */
 type Context = {
@@ -127,6 +159,7 @@ const COMMANDS: Record<CommandName, (args: Args, ctx: Context) => Promise<number
   verify: verifyCommand,
   check: checkCommand,
   triage: triageCommand,
+  'let-me-try': letMeTryCommand,
 };
 
 /** Runs the command `argv` names (without the node and script paths) and returns its exit code. */
@@ -170,15 +203,33 @@ export async function main(argv: string[], io: Io): Promise<number> {
   });
 }
 
+/** Every option of any command that takes a value. */
+const VALUE_OPTIONS = new Set(Object.values(SYNTAX).flatMap((syntax) => syntax.options));
+
+/**
+ * True when `--help` or `-h` is an argument of its own, not the value of an option before it
+ * (`--prompt -h` sends "-h"). As in the parser, a value never starts with "--".
+ */
+function asksForHelp(argv: string[]): boolean {
+  return argv.some((arg, i) => {
+    if (arg !== '--help' && arg !== '-h') return false;
+    const option = /^--([^=]+)$/.exec(argv[i - 1] ?? '')?.[1];
+    return option === undefined || !VALUE_OPTIONS.has(option) || arg === '--help';
+  });
+}
+
 function parseArgs(argv: string[]): Args | 'help' {
-  if (argv[0] === 'help' || argv.some((arg) => arg === '--help' || arg === '-h')) return 'help';
+  if (argv[0] === 'help' || asksForHelp(argv)) return 'help';
 
   const [command, ...rest] = argv;
   if (command === undefined) throw new UsageError('no command given');
-  if (!Object.prototype.hasOwnProperty.call(SYNTAX, command)) {
-    throw new UsageError(`unknown command "${command}" (commands: run, verify, check, triage)`);
+  const known = (record: object): boolean => Object.prototype.hasOwnProperty.call(record, command);
+  if (!known(SYNTAX) && !known(ALIASES)) {
+    throw new UsageError(
+      `unknown command "${command}" (commands: ${Object.keys(SYNTAX).join(', ')})`,
+    );
   }
-  const name = command as CommandName;
+  const name = known(ALIASES) ? (ALIASES[command] as CommandName) : (command as CommandName);
   const syntax = SYNTAX[name];
 
   const skills: string[] = [];
@@ -200,10 +251,12 @@ function parseArgs(argv: string[]): Args | 'help' {
     if (key === undefined || !syntax.options.includes(key)) {
       throw new UsageError(`unknown option ${arg.split('=')[0]} for "${name}"`);
     }
-    // `--key=value`, or `--key value`; a value may start with "-" (`--below -1` is then rejected
-    // as out of range), but not with "--", which is the next option.
-    const value = match?.[2] ?? rest[++i];
-    if (value === undefined || value.startsWith('--')) {
+    // `--key=value`, or `--key value`; a separate value may start with "-" (`--below -1` is then
+    // rejected as out of range), but not with "--", which is the next option. After "=" anything
+    // is the value: that is how a prompt starting with "--" is given.
+    const inline = match?.[2];
+    const value = inline ?? rest[++i];
+    if (value === undefined || (inline === undefined && value.startsWith('--'))) {
       throw new UsageError(`--${key} needs a value`);
     }
     options.set(key, value);
@@ -625,6 +678,84 @@ async function triageCommand(args: Args, ctx: Context): Promise<number> {
   }
   ctx.out(`Report: ${ctx.show(reportPath)}`);
   return 0;
+}
+
+/** The option's value; a `UsageError` when it is missing or empty. */
+function requiredOption(args: Args, key: string, placeholder: string): string {
+  return Option.from(args.options.get(key)).filter((value) => value.trim() !== '').match(
+    (value) => value,
+    () => {
+      throw new UsageError(`${args.command} needs --${key} <${placeholder}>`);
+    },
+  );
+}
+
+/**
+ * The prompt from `--prompt`, or from the file `--prompt-file` names, read as a `SKILL.md` is:
+ * exactly one of them, and not blank.
+ */
+async function readPrompt(args: Args, cwd: string): Promise<string> {
+  const text = Option.from(args.options.get('prompt'));
+  const file = Option.from(args.options.get('prompt-file')).map((name) => path.resolve(cwd, name));
+  if (text.isSome() && file.isSome()) {
+    throw new UsageError('give the prompt with --prompt or with --prompt-file, not both');
+  }
+  const prompt = await text.matchAsync(
+    async (value) => value,
+    () =>
+      file.matchAsync(
+        async (name) =>
+          (await readIfPresent(name)).match(
+            (value) => value,
+            () => {
+              throw new ConfigError(`cannot read the prompt file ${name}: it does not exist`);
+            },
+          ),
+        () => {
+          throw new UsageError(
+            `${args.command} needs a prompt: --prompt <text> or --prompt-file <path>`,
+          );
+        },
+      ),
+  );
+  if (prompt.trim() === '') throw new UsageError('the prompt is empty');
+  return prompt;
+}
+
+async function letMeTryCommand(args: Args, ctx: Context): Promise<number> {
+  const skill = requiredOption(args, 'skill', 'folder');
+  const model = requiredOption(args, 'model', 'id');
+  const reps = positiveInteger(args, 'reps').orElse(1);
+  const timeoutSeconds = positiveInteger(args, 'timeout').orElse(120);
+  const prompt = await readPrompt(args, ctx.cwd);
+  const settings: AdapterSettings = {
+    adapter: Option.from(args.options.get('adapter')).orElse('claude-cli'),
+    id: model,
+    ...Option.from(args.options.get('provider')).match(
+      (provider) => ({ provider }),
+      () => ({}),
+    ),
+  };
+
+  const skillDir = path.resolve(ctx.cwd, skill);
+  const tried = await letMeTry(
+    { skillDir, settings, prompt, reps, timeoutSeconds, cwd: ctx.cwd },
+    { log: ctx.err },
+  );
+  // A signal kills the calls in flight, which then end as errors: none of them is an answer.
+  ctx.throwIfStopped();
+
+  const output = args.flags.has('json') ? renderJson(tried) : renderText(tried, ctx.show);
+  await Option.from(args.options.get('out')).matchAsync(
+    async (out) => {
+      const file = path.resolve(ctx.cwd, out);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, output);
+      ctx.err(`Written: ${ctx.show(file)}`);
+    },
+    async () => ctx.write(output),
+  );
+  return failedCalls(tried) === 0 ? 0 : 1;
 }
 
 /** True when this module is the script node runs, also through npm's bin link. */
