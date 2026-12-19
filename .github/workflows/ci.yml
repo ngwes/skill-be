@@ -12,16 +12,16 @@ env:
 
 jobs:
   test:
-    # Child processes, kills and paths differ between POSIX and Windows. engines.node is >=20, so
+    # Child processes, kills and paths differ between POSIX and Windows. engines.node is >=22, so
     # the oldest supported Node runs too, once: the code under test is the same on both systems.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node: [22]
+        node: [24]
         include:
           - os: ubuntu-latest
-            node: 20
+            node: 22
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -30,7 +30,7 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       # Dependabot writes package-lock.json with npm 11, which leaves optional peer dependencies out of it;
-      # npm 10, the npm of Node 20 and 22, wants them there and npm ci refuses the lockfile. publish.yml does the same.
+      # npm 10, the npm of Node 22, wants them there and npm ci refuses the lockfile. publish.yml does the same.
       - run: npm install -g npm@^11.5.1
       - run: npm ci
       - run: npm run build
@@ -47,7 +47,7 @@ jobs:
           node-version: 22
           cache: npm
       # Dependabot writes package-lock.json with npm 11, which leaves optional peer dependencies out of it;
-      # npm 10, the npm of Node 20 and 22, wants them there and npm ci refuses the lockfile. publish.yml does the same.
+      # npm 10, the npm of Node 22, wants them there and npm ci refuses the lockfile. publish.yml does the same.
       - run: npm install -g npm@^11.5.1
       - run: npm ci
       - run: npm run build
