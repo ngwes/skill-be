@@ -29,6 +29,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      # Dependabot writes package-lock.json with npm 11, which leaves optional peer dependencies out of it;
+      # npm 10, the npm of Node 20 and 22, wants them there and npm ci refuses the lockfile. publish.yml does the same.
+      - run: npm install -g npm@^11.5.1
       - run: npm ci
       - run: npm run build
       - run: npm test -- --run
@@ -43,6 +46,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # Dependabot writes package-lock.json with npm 11, which leaves optional peer dependencies out of it;
+      # npm 10, the npm of Node 20 and 22, wants them there and npm ci refuses the lockfile. publish.yml does the same.
+      - run: npm install -g npm@^11.5.1
       - run: npm ci
       - run: npm run build
       - run: npm pack --pack-destination "$RUNNER_TEMP"
