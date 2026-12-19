@@ -7,6 +7,9 @@ updates:
       interval: weekly
       day: monday
     groups:
+      # The release tooling moves together (its plugins follow semantic-release), majors included.
+      release-tooling:
+        patterns: ["semantic-release", "@semantic-release/*", "@commitlint/*"]
       npm-minor-patch:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
