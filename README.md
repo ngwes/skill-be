@@ -48,7 +48,7 @@ Contents: [Install](#install) · [Example: test a skill end to end](#example-tes
 
 ## Install
 
-Requires Node 20 or newer.
+Requires Node 22 or newer.
 
 ```sh
 npm install --save-dev @ngwes/skill-be
@@ -1826,7 +1826,7 @@ Before the first model call, `run` installs each distinct list into its own fold
 
 When the command ends, the folder is deleted. A folder skill-be cannot delete (a file still held open, for example) is a warning on stderr, `warning: could not remove <folder> (<reason>)`, and does not change the exit code. `skill-be run --keep-deps` and `skill-be triage --keep-deps` keep it, and the next command reuses it while the entries of the list are the same. skill-be compares the entries, not what is behind them: after you repack a `.tgz` under the same name, delete `.skill-be/deps`. `verify` takes no `--keep-deps`, since it installs nothing.
 
-**A library kept as TypeScript source cannot be listed as it is.** Node 20 runs the code with no TypeScript loader, so `import { Money } from 'tiny-money'` needs JavaScript. List a built folder or an `npm pack` file. For `tiny-money` of the [first example](#example-test-a-skill-end-to-end), compile `lib/index.ts` into a folder, add a `package.json` to it (a `name`, `"type": "module"` and a `main` of `index.js`), then list that folder:
+**A library kept as TypeScript source cannot be listed as it is.** skill-be runs the code with Node and no TypeScript loader, so `import { Money } from 'tiny-money'` needs JavaScript. List a built folder or an `npm pack` file. For `tiny-money` of the [first example](#example-test-a-skill-end-to-end), compile `lib/index.ts` into a folder, add a `package.json` to it (a `name`, `"type": "module"` and a `main` of `index.js`), then list that folder:
 
 ```sh
 npx tsc lib/index.ts --outDir build/tiny-money --module nodenext --target es2022

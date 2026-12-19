@@ -32,7 +32,7 @@ issue says what skill-be does now, what it should do and when it is done:
 
 ## Setting up
 
-You need Node 20 or newer, npm and Git.
+You need Node 22 or newer, npm and Git.
 
 ```sh
 npm ci                   # also installs the Git hooks
@@ -59,7 +59,7 @@ The documentation site is a separate package in `site/`: `cd site && npm ci && n
 - **Look at what you changed.** After changing the HTML page of `run --html` or the site, take a screenshot in the dark
   and the light theme, at desktop and phone width, and look at it.
 - **Run the suite before you push.** The pre-commit hook runs it; CI runs it on every pull request, on Ubuntu and
-  Windows, Node 20 and 22, and runs the GitHub Action on the demo project.
+  Windows, Node 22 and 24, and runs the GitHub Action on the demo project.
 
 ### Rules a change keeps
 
