@@ -1,3 +1,13 @@
+# [2.0.0](https://github.com/ngwes/skill-be/compare/v1.6.0...v2.0.0) (2026-12-19)
+
+
+* feat!: require Node 22 or later ([0880544](https://github.com/ngwes/skill-be/commit/08805443d5a9c03f70f4a3c492700a48fa589959))
+
+
+### BREAKING CHANGES
+
+* skill-be needs Node 22 or later; Node 20 is no longer supported.
+
 # [1.6.0](https://github.com/ngwes/skill-be/compare/v1.5.0...v1.6.0) (2026-12-13)
 
 
