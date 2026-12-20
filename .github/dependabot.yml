@@ -6,6 +6,10 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    # TypeScript 7 no longer exports the compiler API that skill-be uses: ignore its majors until ngwes/skill-be#73.
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
       # The release tooling moves together (its plugins follow semantic-release), majors included.
       release-tooling:
