@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Runner } from '../src/adapters/common.js';
+import type { TypeScript } from '../src/checks/typescript.js';
 import { prepareCodeTests, type CodeTests } from '../src/code-tests/runtime.js';
 import type { ProcessOptions } from '../src/process.js';
 import { ConfigError, type Config, type Scenario, type SkillSuite } from '../src/types.js';
@@ -172,6 +173,24 @@ async function prepare(
 }
 
 const depsRoot = (): string => path.join(root, '.skill-be', 'deps');
+
+/**
+ * A stand-in for the `typescript` package whose compiler "transpiles" by returning the source as
+ * it is (enough for test files without types) and records each time its process is ended.
+ */
+function recordingTypescript(closed: string[]): () => Promise<TypeScript> {
+  class API {
+    transpileModule(source: string): { outputText: string } {
+      return { outputText: source };
+    }
+
+    close(): void {
+      closed.push('closed');
+    }
+  }
+  const sync = { API, ModuleKind: { ESNext: 99 }, ScriptTarget: { ES2022: 9 } };
+  return async () => ({ version: '7.1.0', sync, ast: {}, fs: {} }) as unknown as TypeScript;
+}
 
 describe('prepareCodeTests', () => {
   it('fills scenario.tests with the names in order', CHILD_TEST, async () => {
@@ -376,6 +395,32 @@ describe('prepareCodeTests', () => {
     await expect(preparing).rejects.toThrow(ConfigError);
     await expect(preparing).rejects.toThrow(/code tests.*"typescript" package/);
     expect(existsSync(path.join(root, '.skill-be'))).toBe(false);
+  });
+
+  it('ends its compiler process on dispose, once', CHILD_TEST, async () => {
+    await put('skill-tests/sum/adds.test.ts', `${IMPORT_TEST}test('one', () => {});\n`);
+    const closed: string[] = [];
+    const codeTests = await prepare([await makeSuite('sum', [contractScenario('adds')])], {
+      loadTypescript: recordingTypescript(closed),
+    });
+    expect(closed).toEqual([]);
+
+    await codeTests.dispose();
+    await codeTests.dispose();
+
+    expect(closed).toEqual(['closed']);
+  });
+
+  it('ends its compiler process when preparing fails', async () => {
+    await put('skill-tests/sum/adds.test.ts', `${IMPORT_TEST}test('one', () => {});\n`);
+    const missing = path.join(root, 'missing-packages.json');
+    const closed: string[] = [];
+    const preparing = prepare([await makeSuite('sum', [contractScenario('adds')], missing)], {
+      loadTypescript: recordingTypescript(closed),
+    });
+
+    await expect(preparing).rejects.toThrow(ConfigError);
+    expect(closed).toEqual(['closed']);
   });
 
   it('names the skill when its package list does not exist', async () => {

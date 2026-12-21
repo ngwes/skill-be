@@ -4,10 +4,10 @@
  * stop it from running.
  */
 
-import type { CompilerOptions } from 'typescript';
+import type { RawCompilerOptions } from 'typescript/sync';
 import { Option } from '@ngwes/mini-fp';
 import { extractCodeBlocks } from '../checks/code-blocks.js';
-import { format, type TypeScript } from '../checks/typescript.js';
+import { format, type Compiler, type TypeScript } from '../checks/typescript.js';
 
 /** The languages a code block may be in to count as the answer. */
 export const ANSWER_LANGUAGES = ['ts', 'typescript', 'js', 'javascript'];
@@ -30,15 +30,15 @@ const TESTING_IMPORT = /(\bfrom\s*|\bimport\s*\(\s*)(['"])@ngwes\/skill-be\/test
  * where skill-be runs and not from the folder the file is in; other imports stay as written.
  * `fileName` names the source in the compiler.
  *
- * `ts` is the `typescript` module, which skill-be loads only when a code test needs it.
+ * `compiler` is a compiler process, which skill-be starts only when a code test needs it.
  */
 export function transpile(
-  ts: TypeScript,
+  { ts, api }: Compiler,
   source: string,
   fileName: string,
   testingUrl: string,
 ): string {
-  const { outputText } = ts.transpileModule(source, {
+  const { outputText } = api.transpileModule(source, {
     fileName,
     compilerOptions: compilerOptions(ts),
   });
@@ -53,27 +53,27 @@ export function transpile(
  * source parses. Type errors are not looked for.
  */
 export function syntaxErrors(
-  ts: TypeScript,
+  { ts, api }: Compiler,
   source: string,
   fileName: string,
 ): { line: number; message: string }[] {
-  const { diagnostics = [] } = ts.transpileModule(source, {
+  const { diagnostics = [] } = api.transpileModule(source, {
     fileName,
     reportDiagnostics: true,
     compilerOptions: compilerOptions(ts),
   });
   return diagnostics.map((diagnostic) => ({
-    line: Option.from(diagnostic.file)
-      .bind((file) =>
-        Option.from(diagnostic.start).map(
-          (start) => file.getLineAndCharacterOfPosition(start).line + 1,
-        ),
-      )
+    line: Option.from(diagnostic.startPosition)
+      .map((start) => start.line + 1)
       .orElse(1),
     message: format(ts, diagnostic),
   }));
 }
 
-function compilerOptions(ts: TypeScript): CompilerOptions {
-  return { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, esModuleInterop: true };
+function compilerOptions({ sync }: TypeScript): RawCompilerOptions {
+  return {
+    module: sync.ModuleKind.ESNext,
+    target: sync.ScriptTarget.ES2022,
+    esModuleInterop: true,
+  };
 }

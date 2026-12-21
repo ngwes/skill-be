@@ -1,5 +1,5 @@
-import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { loadTypescript, startCompiler, type Compiler } from '../src/checks/typescript.js';
 import {
   ANSWER_LANGUAGES,
   extractAnswer,
@@ -8,6 +8,17 @@ import {
 } from '../src/code-tests/compile.js';
 
 const URL_OF_TESTING = 'file:///skill-be/dist/testing.js';
+
+/** A compiler process of skill-be's own `typescript`, for every test of this file. */
+let ts: Compiler;
+
+beforeAll(async () => {
+  ts = startCompiler('code tests', '.', await loadTypescript('code tests', '.', {}));
+});
+
+afterAll(() => {
+  ts.dispose();
+});
 
 const block = (lang: string, code: string): string => '```' + lang + '\n' + code + '\n```\n';
 

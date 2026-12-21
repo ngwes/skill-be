@@ -1,21 +1,25 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { Option, TryAsync, foldAsync } from '@ngwes/mini-fp';
-import type { BindingName, Diagnostic, Node, SourceFile, Statement } from 'typescript';
+import { Option, TryAsync, foldAsync, using } from '@ngwes/mini-fp';
+import type { BindingName, Node, SourceFile, Statement } from 'typescript/ast';
 import { splitCommandLine } from '../adapters/command.js';
 import { valueOrThrow } from '../checked.js';
 import { runProcess } from '../process.js';
 import { ConfigError, type SkillSuite, type TypecheckConfig } from '../types.js';
 import { extractCodeBlocks, type CodeBlock } from './code-blocks.js';
 import {
-  compilerOptions,
-  createHost,
+  createProgram,
   format,
   libraryExports,
   loadTypescript,
   resolveEntry,
+  startCompiler,
   toTsPath,
+  withCompiler,
+  type Compiler,
+  type Diagnostic,
   type Library,
+  type Program,
   type TypeScript,
   type TypescriptDeps,
 } from './typescript.js';
@@ -68,7 +72,10 @@ export async function typecheckSkill(
   const blocks = extractCodeBlocks(suite.skillText).filter((block) => !block.skip);
   const { problems, warnings } = await Option.from(cfg.command).matchAsync(
     (command) => runCommand(suite, blocks, command, root),
-    async () => compile(await loadTypescript('typecheck', root, deps), suite, blocks, cfg, root),
+    () =>
+      withCompiler('typecheck', root, deps, (compiler) =>
+        compile(compiler, suite, blocks, cfg, root),
+      ),
   );
   return { ok: problems.length === 0, problems, warnings };
 }
@@ -92,12 +99,13 @@ export async function validateTypecheck(
       for (const [skill, prelude] of Object.entries(cfg.preludes ?? {})) {
         preludeFile(skill, prelude, root);
       }
+      // The compiler starts only when there is a library to load.
       Option.from(cfg.library).onSome((name) => {
         const library = resolveLibrary(name, root);
-        const options = compilerOptions(ts);
         const virtualDir = toTsPath(path.join(path.resolve(root), '.skill-be-typecheck'));
-        const host = createHost(ts, options, Option.some(library));
-        libraryExports(ts, host, options, library, virtualDir, TYPECHECK_LIBRARY);
+        using(startCompiler('typecheck', root, ts), (compiler) => {
+          libraryExports(compiler, library, virtualDir, TYPECHECK_LIBRARY);
+        });
       });
     },
   );
@@ -190,14 +198,14 @@ async function runCommand(
 /** A compiled block: its virtual file holds a one-line header, then the block's code. */
 type Unit = { block: CodeBlock; fileName: string };
 
-async function compile(
-  ts: TypeScript,
+function compile(
+  compiler: Compiler,
   suite: SkillSuite,
   blocks: CodeBlock[],
   cfg: TypecheckConfig,
   root: string,
-): Promise<{ problems: string[]; warnings: string[] }> {
-  const options = compilerOptions(ts);
+): { problems: string[]; warnings: string[] } {
+  const { ts, api } = compiler;
   const library = Option.from(cfg.library).map((name) => resolveLibrary(name, root));
   const preludePath = Option.from(cfg.preludes?.[suite.name]).map((prelude) =>
     preludeFile(suite.name, prelude, root),
@@ -205,10 +213,10 @@ async function compile(
 
   // Virtual files live under the root, so a package name resolves from the root's node_modules.
   const virtualDir = toTsPath(path.join(path.resolve(root), '.skill-be-typecheck', suite.name));
-  const host = createHost(ts, options, library);
+  const files = new Map<string, string>();
 
   const exports = library.match(
-    (found) => libraryExports(ts, host, options, found, virtualDir, TYPECHECK_LIBRARY).symbols,
+    (found) => libraryExports(compiler, found, virtualDir, TYPECHECK_LIBRARY).symbols,
     () => [],
   );
   const exportNames = exports.map((symbol) => symbol.name);
@@ -218,46 +226,47 @@ async function compile(
   /** The imports of the earlier blocks: local name → an import statement binding only it. */
   const carried = new Map<string, string>();
   for (const block of blocks.filter((candidate) => TYPESCRIPT_LANGS.includes(candidate.lang))) {
-    firstSyntaxError(ts, block.code).match(
+    firstSyntaxError(compiler, block.code).match(
       (syntaxError) => {
         warnings.push(
           `${where(suite, block.line)}: the block does not parse, skipped (${syntaxError})`,
         );
       },
-      () => {
-        const source = ts.createSourceFile('block.ts', block.code, ts.ScriptTarget.ESNext, true);
-        const declared = topLevelNames(ts, source.statements);
-        const header = headerFor(declared, carried, exportNames, library);
-        const fileName = `${virtualDir}/block-line-${block.line}.ts`;
-        host.files.set(fileName, header + '\n' + block.code);
-        units.push({ block, fileName });
-        for (const [name, statement] of importBindings(ts, source)) carried.set(name, statement);
-      },
+      () =>
+        using(api.createSourceFile('block.ts', block.code), ({ sourceFile: source }) => {
+          const declared = topLevelNames(ts, source.statements);
+          const header = headerFor(declared, carried, exportNames, library);
+          const fileName = `${virtualDir}/block-line-${block.line}.ts`;
+          files.set(fileName, header + '\n' + block.code);
+          units.push({ block, fileName });
+          for (const [name, statement] of importBindings(ts, source)) carried.set(name, statement);
+        }),
     );
   }
 
   const rootNames = units.map((unit) => unit.fileName);
   preludePath.onSome((file) => rootNames.push(toTsPath(file)));
-  const program = ts.createProgram({ rootNames, options, host: host.compilerHost });
+  const program = createProgram(compiler, files, rootNames, library);
 
   const problems: string[] = [];
   for (const unit of units) {
     const file = program.getSourceFile(unit.fileName)!;
-    for (const diagnostic of failing(ts, program.getSemanticDiagnostics(file))) {
-      const line = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line;
+    for (const diagnostic of failing(ts, program, program.getSemanticDiagnostics(unit.fileName))) {
+      const line = file.getLineAndCharacterOfPosition(diagnostic.pos).line;
       // Line 0 is the header, whose imports were already checked in the block they came from.
       if (line === 0) continue;
       problems.push(`${where(suite, unit.block.line + line)}: ${format(ts, diagnostic)}`);
     }
   }
   preludePath.onSome((preludeFile) => {
-    const file = program.getSourceFile(toTsPath(preludeFile))!;
+    const fileName = toTsPath(preludeFile);
+    const file = program.getSourceFile(fileName)!;
     const diagnostics = [
-      ...program.getSyntacticDiagnostics(file),
-      ...program.getSemanticDiagnostics(file),
+      ...program.getSyntacticDiagnostics(fileName),
+      ...program.getSemanticDiagnostics(fileName),
     ];
-    for (const diagnostic of failing(ts, diagnostics)) {
-      const line = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1;
+    for (const diagnostic of failing(ts, program, diagnostics)) {
+      const line = file.getLineAndCharacterOfPosition(diagnostic.pos).line + 1;
       problems.push(
         `skill "${suite.name}", prelude ${preludeFile} line ${line}: ${format(ts, diagnostic)}`,
       );
@@ -267,14 +276,14 @@ async function compile(
 }
 
 /** The first syntax error of a block, formatted; none when the block parses. */
-function firstSyntaxError(ts: TypeScript, code: string): Option<string> {
-  const { diagnostics = [] } = ts.transpileModule(code, {
+function firstSyntaxError({ ts, api }: Compiler, code: string): Option<string> {
+  const { diagnostics = [] } = api.transpileModule(code, {
     fileName: 'block.ts',
     reportDiagnostics: true,
-    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+    compilerOptions: { target: ts.sync.ScriptTarget.ESNext, module: ts.sync.ModuleKind.ESNext },
   });
   return Option.from(
-    diagnostics.find((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error),
+    diagnostics.find((diagnostic) => diagnostic.category === ts.sync.DiagnosticCategory.Error),
   ).map((error) => format(ts, error));
 }
 
@@ -300,7 +309,7 @@ function headerFor(
 }
 
 /** The names a block declares at its top level, its imports included. */
-function topLevelNames(ts: TypeScript, statements: readonly Statement[]): Set<string> {
+function topLevelNames({ ast: ts }: TypeScript, statements: readonly Statement[]): Set<string> {
   const names = new Set<string>();
   const addBinding = (name: BindingName): void => {
     if (ts.isIdentifier(name)) {
@@ -308,7 +317,8 @@ function topLevelNames(ts: TypeScript, statements: readonly Statement[]): Set<st
       return;
     }
     for (const element of name.elements) {
-      if (!ts.isOmittedExpression(element)) addBinding(element.name);
+      // A hole (`[a, , b]`) is a binding element without a name.
+      if (!ts.isOmittedExpression(element)) Option.from(element.name).onSome(addBinding);
     }
   };
 
@@ -343,18 +353,13 @@ function topLevelNames(ts: TypeScript, statements: readonly Statement[]): Set<st
 }
 
 /** Each name a block imports, with an import statement that binds only that name. */
-function importBindings(ts: TypeScript, source: SourceFile): Map<string, string> {
+function importBindings({ ast: ts }: TypeScript, source: SourceFile): Map<string, string> {
   const bindings = new Map<string, string>();
   for (const statement of source.statements.filter(ts.isImportDeclaration)) {
     const clause = statement.importClause;
     if (clause === undefined) continue;
     const from = statement.moduleSpecifier.getText(source);
-    // `phaseModifier` exists since TypeScript 5.9; before it, only `isTypeOnly` says `import type`.
-    const typeOnly =
-      clause.phaseModifier === undefined
-        ? clause.isTypeOnly
-        : clause.phaseModifier === ts.SyntaxKind.TypeKeyword;
-    const type = typeOnly ? 'type ' : '';
+    const type = clause.phaseModifier === ts.SyntaxKind.TypeKeyword ? 'type ' : '';
     if (clause.name !== undefined) {
       bindings.set(clause.name.text, `import ${type}${clause.name.text} from ${from};`);
     }
@@ -374,18 +379,23 @@ function importBindings(ts: TypeScript, source: SourceFile): Map<string, string>
   return bindings;
 }
 
-/** The errors the preset does not tolerate. */
-function failing(ts: TypeScript, diagnostics: readonly Diagnostic[]): Diagnostic[] {
+/** The errors the preset does not tolerate; `program` holds their files. */
+function failing(
+  ts: TypeScript,
+  program: Program,
+  diagnostics: readonly Diagnostic[],
+): Diagnostic[] {
   return diagnostics.filter(
     (diagnostic) =>
-      diagnostic.category === ts.DiagnosticCategory.Error && !tolerated(ts, diagnostic),
+      diagnostic.category === ts.sync.DiagnosticCategory.Error &&
+      !tolerated(ts, program, diagnostic),
   );
 }
 
-function tolerated(ts: TypeScript, diagnostic: Diagnostic): boolean {
+function tolerated({ ast: ts }: TypeScript, program: Program, diagnostic: Diagnostic): boolean {
   if (TOLERATED.has(diagnostic.code)) return true;
   if (!ARITHMETIC_OPERAND.includes(diagnostic.code)) return false;
-  return nodeOf(ts, diagnostic)
+  return nodeOf(program, diagnostic)
     .bind((node) => Option.from(node.parent))
     .filter(
       (parent) =>
@@ -398,15 +408,18 @@ function tolerated(ts: TypeScript, diagnostic: Diagnostic): boolean {
 }
 
 /** The outermost node whose text is exactly the span a diagnostic points at. */
-function nodeOf(ts: TypeScript, diagnostic: Diagnostic): Option<Node> {
-  const { file, start, length } = diagnostic;
-  if (file === undefined || start === undefined || length === undefined) return Option.none();
-  let match: Node | undefined;
-  const visit = (node: Node): void => {
-    if (match !== undefined || start < node.pos || start >= node.end) return;
-    if (node.getStart(file) === start && node.end === start + length) match = node;
-    else ts.forEachChild(node, visit);
-  };
-  ts.forEachChild(file, visit);
-  return Option.from(match);
+function nodeOf(program: Program, diagnostic: Diagnostic): Option<Node> {
+  const { fileName, pos: start, end } = diagnostic;
+  return Option.from(fileName)
+    .bind((name) => Option.from(program.getSourceFile(name)))
+    .bind((file) => {
+      let match: Node | undefined;
+      const visit = (node: Node): void => {
+        if (match !== undefined || start < node.pos || start >= node.end) return;
+        if (node.getStart(file) === start && node.end === end) match = node;
+        else node.forEachChild(visit);
+      };
+      file.forEachChild(visit);
+      return Option.from(match);
+    });
 }
