@@ -1,3 +1,13 @@
+# [3.0.0](https://github.com/ngwes/skill-be/compare/v2.0.0...v3.0.0) (2026-12-21)
+
+* feat!: drive the TypeScript presets and code tests through the TypeScript 7.1 API ([71aba3c](https://github.com/ngwes/skill-be/commit/71aba3c72718c2a1637134dd5819f54acc2f541e)), closes [#73](https://github.com/ngwes/skill-be/issues/73), references [#75](https://github.com/ngwes/skill-be/issues/75)
+
+### BREAKING CHANGES
+
+* TypeScript 7.1 or later is required for the typecheck and coverage presets and
+  for code tests. TypeScript 5, 6 and 7.0 are not supported; skill-be 2 is the last version that
+  works with TypeScript 5 and 6 (see [#75](https://github.com/ngwes/skill-be/issues/75)).
+
 # [2.0.0](https://github.com/ngwes/skill-be/compare/v1.6.0...v2.0.0) (2026-12-19)
 
 
