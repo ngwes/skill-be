@@ -7,9 +7,14 @@
 
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { TryAsync } from '@ngwes/mini-fp';
+import { Option, TryAsync } from '@ngwes/mini-fp';
 import type { Runner } from '../adapters/common.js';
-import { loadTypescript, type TypeScript, type TypescriptDeps } from '../checks/typescript.js';
+import {
+  loadTypescript,
+  startCompiler,
+  type Compiler,
+  type TypescriptDeps,
+} from '../checks/typescript.js';
 import { ConfigError, type Config, type Scenario, type SkillSuite } from '../types.js';
 import { extractAnswer, transpile } from './compile.js';
 import { executeTests, listTests, type TestOutcome } from './execute.js';
@@ -33,8 +38,8 @@ export type CodeTests = {
    */
   run(skill: string, scenarioId: string, output: string): Promise<CodeTestResult>;
   /**
-   * Deletes the run's compiled files, and the install folders unless `keepDeps`. A folder that
-   * cannot be removed does not stop the others.
+   * Ends the compiler process, and deletes the run's compiled files and the install folders
+   * unless `keepDeps`. A folder that cannot be removed does not stop the others.
    *
    * @throws CleanupError naming every folder it could not remove.
    */
@@ -92,8 +97,8 @@ type PreparedSuite = {
 /**
  * Installs, transpiles and lists the code tests of `suites`, before any model call. A suite
  * without an output contract passes through untouched and needs neither TypeScript nor an
- * install. When preparing fails, what it created is removed (install folders kept with
- * `keepDeps`).
+ * install. A compiler process transpiles the answers until `dispose`. When preparing fails,
+ * the process is ended and what it created is removed (install folders kept with `keepDeps`).
  *
  * @throws ConfigError when TypeScript is missing, a package list is missing or invalid or does
  * not install, or a test file throws on load or registers no tests.
@@ -107,8 +112,11 @@ export async function prepareCodeTests(
   const installDirs = new Set<string>();
   const runDirs = new Set<string>();
   const prepared = new Map<string, PreparedSuite>();
+  let compiler = Option.none<Compiler>();
 
   const dispose = async (): Promise<void> => {
+    compiler.onSome((started) => started.dispose());
+    compiler = Option.none();
     const removals = [
       ...[...runDirs].map((dir) => ({ dir, remove: () => rm(dir, REMOVE_FOLDER) })),
       ...(opts.keepDeps ? [] : [...installDirs]).map((dir) => ({
@@ -132,6 +140,8 @@ export async function prepareCodeTests(
   const ts = await loadTypescript('code tests', config.root, opts);
   const testsDir = config.codeTests.tests;
   if (testsDir === null) throw new Error('suites with output contracts need codeTests.tests');
+  const open = startCompiler('code tests', config.root, ts);
+  compiler = Option.some(open);
 
   let answers = 0;
   const run = async (skill: string, id: string, output: string): Promise<CodeTestResult> => {
@@ -144,7 +154,7 @@ export async function prepareCodeTests(
     answers += 1;
     const answerFile = path.join(suite.runDir, 'answers', `${answers}.js`);
     const writeError = await TryAsync.runAsync(() =>
-      writeFile(answerFile, transpile(ts, code, 'answer.ts', TESTING_URL)),
+      writeFile(answerFile, transpile(open, code, 'answer.ts', TESTING_URL)),
     ).match<string | null>(
       () => null,
       (error) => `cannot write the answer ${answerFile} (${(error as Error).message})`,
@@ -179,7 +189,7 @@ export async function prepareCodeTests(
       runDirs.add(runDir);
       await mkdir(path.join(runDir, 'answers'), { recursive: true });
       for (const file of suite.codeFiles) {
-        await compileFile(ts, file, compiledPath(runDir, testsDir, file), written);
+        await compileFile(open, file, compiledPath(runDir, testsDir, file), written);
       }
       const scenarios = new Map<string, PreparedScenario>();
       for (const scenario of suite.scenarios) {
@@ -272,7 +282,7 @@ function compiledPath(runDir: string, testsDir: string, file: string): string {
 
 /** Transpiles a `.ts` file, copies any other file; a file already written is skipped. */
 async function compileFile(
-  ts: TypeScript,
+  compiler: Compiler,
   file: string,
   target: string,
   written: Set<string>,
@@ -281,7 +291,7 @@ async function compileFile(
   written.add(target);
   await mkdir(path.dirname(target), { recursive: true });
   if (file.endsWith('.ts')) {
-    await writeFile(target, transpile(ts, await readFile(file, 'utf8'), file, TESTING_URL));
+    await writeFile(target, transpile(compiler, await readFile(file, 'utf8'), file, TESTING_URL));
   } else {
     await copyFile(file, target);
   }

@@ -1,18 +1,17 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Either, Option, Try, TryAsync } from '@ngwes/mini-fp';
-import type { Declaration, Symbol as TsSymbol, TypeChecker } from 'typescript';
+import type { Declaration } from 'typescript/ast';
+import type { Checker, Symbol as TsSymbol } from 'typescript/sync';
 import { splitCommandLine } from '../adapters/command.js';
 import { valueOrThrow } from '../checked.js';
 import { runProcess, type ProcessResult } from '../process.js';
 import { ConfigError, type CoverageConfig, type SkillSuite } from '../types.js';
 import {
-  compilerOptions,
-  createHost,
   libraryExports,
-  loadTypescript,
   resolveEntry,
   toTsPath,
+  withCompiler,
   type TypeScript,
   type TypescriptDeps,
 } from './typescript.js';
@@ -94,7 +93,7 @@ export async function validateCoverage(
 ): Promise<void> {
   await Option.from(cfg.command).matchAsync(
     (command) => void commandWords(command),
-    async () => void (await entryExports(cfg, root, deps)),
+    () => entryExports(cfg, root, deps, () => undefined),
   );
 }
 
@@ -109,12 +108,16 @@ function commandWords(command: string): [string, ...string[]] {
   return [bin, ...args];
 }
 
-/** The symbols `cfg.entry` exports, with the compiler and checker that read them. */
-async function entryExports(
+/**
+ * Runs `use` with the symbols `cfg.entry` exports and the package and checker that read them,
+ * while the compiler that read them is running.
+ */
+async function entryExports<T>(
   cfg: CoverageConfig,
   root: string,
   deps: CoverageDeps,
-): Promise<{ ts: TypeScript; checker: TypeChecker; symbols: TsSymbol[] }> {
+  use: (found: { ts: TypeScript; checker: Checker; symbols: readonly TsSymbol[] }) => T,
+): Promise<T> {
   const entry = valueOrThrow(
     Option.from(cfg.entry).toEither(
       () =>
@@ -122,12 +125,11 @@ async function entryExports(
         'the library; or set "checks.coverage.command" to list the API with a command',
     ),
   );
-  const ts = await loadTypescript('coverage', root, deps);
-  const library = resolveEntry(entry, root, ENTRY);
-  const options = compilerOptions(ts);
-  const host = createHost(ts, options, Option.some(library));
-  const virtualDir = toTsPath(path.join(path.resolve(root), '.skill-be-coverage'));
-  return { ts, ...libraryExports(ts, host, options, library, virtualDir, ENTRY) };
+  return withCompiler('coverage', root, deps, (compiler) => {
+    const library = resolveEntry(entry, root, ENTRY);
+    const virtualDir = toTsPath(path.join(path.resolve(root), '.skill-be-coverage'));
+    return use({ ts: compiler.ts, ...libraryExports(compiler, library, virtualDir, ENTRY) });
+  });
 }
 
 /** The names the command prints, one per line. */
@@ -171,16 +173,16 @@ async function typescriptApi(
   root: string,
   deps: CoverageDeps,
 ): Promise<ApiName[]> {
-  const { ts, checker, symbols } = await entryExports(cfg, root, deps);
-
-  const api: ApiName[] = [];
-  for (const symbol of symbols) {
-    api.push({ name: symbol.name, word: symbol.name });
-    for (const member of publicMembers(ts, checker, symbol)) {
-      api.push({ name: `${symbol.name}.${member}`, word: member });
+  return entryExports(cfg, root, deps, ({ ts, checker, symbols }) => {
+    const api: ApiName[] = [];
+    for (const symbol of symbols) {
+      api.push({ name: symbol.name, word: symbol.name });
+      for (const member of publicMembers(ts, checker, symbol)) {
+        api.push({ name: `${symbol.name}.${member}`, word: member });
+      }
     }
-  }
-  return api;
+    return api;
+  });
 }
 
 /**
@@ -189,31 +191,38 @@ async function typescriptApi(
  * `#private` member and a member named by a symbol (`[Symbol.iterator]`) are not API names. A
  * member a class inherits is listed under the class that declares it.
  */
-function publicMembers(ts: TypeScript, checker: TypeChecker, exported: TsSymbol): string[] {
+function publicMembers({ sync, ast }: TypeScript, checker: Checker, exported: TsSymbol): string[] {
   const symbol =
-    exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
-  if (!(symbol.flags & ts.SymbolFlags.Class)) return [];
+    exported.flags & sync.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
+  if (!(symbol.flags & sync.SymbolFlags.Class)) return [];
 
-  const members = [...(symbol.members?.values() ?? []), ...(symbol.exports?.values() ?? [])];
+  const members = [...symbol.getMembers().values(), ...symbol.getExports().values()];
   return members
     .filter((member) => !member.name.startsWith('__@'))
-    .filter((member) => member.declarations?.some((declaration) => isPublic(ts, declaration)))
+    .filter((member) =>
+      member.declarations.some((handle) =>
+        Option.from(handle.resolve())
+          .filter((declaration) => isPublic(ast, declaration))
+          .isSome(),
+      ),
+    )
     .map((member) => member.name);
 }
 
-function isPublic(ts: TypeScript, declaration: Declaration): boolean {
+function isPublic(ts: TypeScript['ast'], declaration: Declaration): boolean {
   const isMember =
     ts.isPropertyDeclaration(declaration) ||
     ts.isMethodDeclaration(declaration) ||
     ts.isGetAccessorDeclaration(declaration) ||
     ts.isSetAccessorDeclaration(declaration) ||
-    (ts.isParameter(declaration) &&
+    (ts.isParameterDeclaration(declaration) &&
       ts.isParameterPropertyDeclaration(declaration, declaration.parent));
   if (!isMember) return false;
   const hidden = ts.ModifierFlags.Private | ts.ModifierFlags.Protected;
+  const name = ts.getNameOfDeclaration(declaration);
   return (
     !(ts.getCombinedModifierFlags(declaration) & hidden) &&
-    !(declaration.name !== undefined && ts.isPrivateIdentifier(declaration.name))
+    !(name !== undefined && ts.isPrivateIdentifier(name))
   );
 }
 

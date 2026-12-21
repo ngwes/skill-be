@@ -55,7 +55,78 @@ npm install --save-dev @ngwes/skill-be
 npx skill-be --help
 ```
 
-`typescript` (5 or 6) is an optional peer dependency. Install it (`npm install --save-dev typescript`) to use the TypeScript typecheck and coverage presets, and [code tests](#code-tests). They use the project's own `typescript` when it has one, else the one installed next to skill-be.
+`typescript` 7.1 or later is an optional peer dependency. Install it (`npm install --save-dev typescript`) to use the TypeScript typecheck and coverage presets, and [code tests](#code-tests). They use the project's own `typescript` when it has one, else the one installed next to skill-be.
+
+skill-be 3 needs TypeScript 7.1 or later: it drives the compiler through the API that TypeScript 7.1 exports. TypeScript 5, 6 and 7.0 are not supported. skill-be 2 is the last version that works with TypeScript 5 and 6 (`npm install --save-dev @ngwes/skill-be@2`). Support for them is tracked in [issue 75](https://github.com/ngwes/skill-be/issues/75).
+
+### On TypeScript 5 or 6
+
+npm refuses to install skill-be 3 next to an older `typescript`: it reports a peer dependency conflict. Run some other way (with `npx`, or installed with `--legacy-peer-deps`), skill-be stops with a config error (exit code 2) before any model call, as soon as a check needs the compiler. The typecheck is on by default whenever `typescript` is installed, so you get this error, not a typecheck that quietly turns off:
+
+```
+skill-be: the typecheck preset needs TypeScript 7.1 or later, and the "typescript" package found (/home/me/tiny-money/node_modules/typescript) is 6.0.3. Update it (npm install --save-dev typescript@latest), check the examples with "checks.typecheck.command" instead, or stay on skill-be 2, the last version that works with TypeScript 5 and 6 (see https://github.com/ngwes/skill-be/issues/75)
+```
+
+What you can do:
+
+- Update `typescript` to 7.1 or later.
+- Stay on skill-be 2.
+- Check the examples with your own `tsc` through `checks.typecheck.command`, and turn coverage off or list the API with `checks.coverage.command` ([Checks for another language](#checks-for-another-language)). Nothing of the preset applies then: each block is checked alone, and no error is tolerated. [Code tests](#code-tests) have no such way out: they need TypeScript 7.1 or later.
+
+This script checks each `ts` block with the project's own TypeScript 5 or 6. For the `tiny-money` project of the [first example](#example-test-a-skill-end-to-end), it replaces the `checks` section of `skill-be.yaml`:
+
+```yaml
+checks:
+  typecheck:
+    command: node scripts/check-block.mjs tiny-money ./lib/index.ts
+  coverage: false
+```
+
+`scripts/check-block.mjs` writes the block to a folder in the project, next to a `tsconfig.json` that maps the library's name to its source entry, and runs `tsc` there:
+
+```js
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+// skill-be sends every block that has a language tag: check only the TypeScript ones
+if (!['ts', 'typescript'].includes(process.env.SKILL_BE_LANG)) process.exit(0);
+
+const [library, entry] = process.argv.slice(2);
+// A folder in the project, so that the block resolves the project's packages
+const dir = mkdtempSync('.check-block-');
+try {
+  writeFileSync(path.join(dir, 'block.ts'), `${readFileSync(0, 'utf8')}\nexport {};\n`);
+  const compilerOptions = {
+    target: 'esnext',
+    module: 'esnext',
+    moduleResolution: 'bundler',
+    lib: ['esnext'],
+    types: [],
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    paths: { [library]: [path.resolve(entry)] },
+  };
+  writeFileSync(
+    path.join(dir, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions, files: ['block.ts'] }),
+  );
+  const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc');
+  const { status } = spawnSync(process.execPath, [tsc, '-p', dir], { stdio: 'inherit' });
+  process.exitCode = status ?? 1;
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
+```
+
+A wrong use of the library then fails with the line in the block:
+
+```
+typecheck: 1 problem(s)
+  - skill "money", SKILL.md line 29: the typecheck command failed (exit code 2): .check-block-Rm1sYk/block.ts(10,30): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
+```
 
 `skill-be run` and `skill-be triage` call a model through a CLI you already use, such as Claude Code's `claude`, installed and logged in. `skill-be check` and `skill-be verify` call no model.
 
@@ -1115,7 +1186,7 @@ A run makes, per skill, `scenarios x models x reps x 2` generations (two arms), 
 |---|---|
 | `0` | Success: every skill READY and every blocking check passing (`run`, `verify`, `check`), `triage` finished, every `let-me-try` call answered, or `--help` |
 | `1` | A skill is NOT READY, `verify` found a problem with the result file, a blocking check failed, or a `let-me-try` call failed (the other answers are still written). An unexpected crash also exits 1, with its stack on stderr |
-| `2` | A usage or config error: unknown command or option, a missing or invalid config or eval file, an unknown skill name, no skill with both a `SKILL.md` and an eval file, a broken result file, a misconfigured check or adapter (an `apiKeyEnv` variable unset in CI, missing `provider`, bad `thinking`, unknown adapter), a model or grader CLI that cannot start (not installed, a wrong `bin` or `run`), code tests that cannot be set up (a test file that matches no scenario, a missing package list, an install that fails, a test file that throws when it loads), `triage` with no earlier run, or `let-me-try` without `--skill`, `--model` or a prompt, with both `--prompt` and `--prompt-file`, or with a skill folder that has no `SKILL.md` |
+| `2` | A usage or config error: unknown command or option, a missing or invalid config or eval file, an unknown skill name, no skill with both a `SKILL.md` and an eval file, a broken result file, a misconfigured check or adapter (a `typescript` older than 7.1 where a check needs it, an `apiKeyEnv` variable unset in CI, missing `provider`, bad `thinking`, unknown adapter), a model or grader CLI that cannot start (not installed, a wrong `bin` or `run`), code tests that cannot be set up (a test file that matches no scenario, a missing package list, an install that fails, a test file that throws when it loads), `triage` with no earlier run, or `let-me-try` without `--skill`, `--model` or a prompt, with both `--prompt` and `--prompt-file`, or with a skill folder that has no `SKILL.md` |
 | `130` | Interrupted by SIGINT (Ctrl+C) |
 | `143` | Terminated by SIGTERM |
 
@@ -1780,7 +1851,7 @@ The wrapper is `@ngwes/skill-be/testing`, and it is all a test file needs:
 
 A test fails when it throws or rejects, when it runs longer than `codeTests.testTimeoutSeconds` (10 by default), or when an error is thrown and left uncaught while it runs. All the tests of an answer must finish within `codeTests.answerTimeoutSeconds` (60), or skill-be kills the process: the tests that had finished keep their result, and the others fail.
 
-The test files and helpers are compiled with TypeScript, without a type check, so the optional `typescript` peer is required. `check` parses all of them, and a syntax error blocks it (exit code 1). A test file that throws when it loads, or that registers no test, stops `run` before the first model call (exit code 2).
+The test files and helpers are compiled with TypeScript, without a type check, so the optional `typescript` peer (7.1 or later) is required. `check` parses all of them, and a syntax error blocks it (exit code 1). A test file that throws when it loads, or that registers no test, stops `run` before the first model call (exit code 2).
 
 `verify` only hashes files. The fingerprint of a skill with code tests covers its folder under the tests folder, `_shared` and its package list, so changing a test after the last run makes `verify` fail until you run again. For code tests it runs nothing, and needs neither TypeScript nor npm.
 
@@ -1858,7 +1929,7 @@ The model's mistakes fail tests. What skill-be could not run is an error, not a 
 | A test throws, or runs longer than `codeTests.testTimeoutSeconds` | That test fails |
 | The code never returns, runs out of memory or crashes the process | The tests that had finished keep their result; the others fail |
 | The tests could not run: the process cannot start, or the answer cannot be written to the run folder | An error: the tests count as 0, it adds to the skill's error count, and `gate.blockOnErrors` blocks on it |
-| Before the first model call: `typescript` missing, a package list missing or invalid, a failed install, a test file that throws when it loads or registers no test | A config error, exit code 2, no model call |
+| Before the first model call: `typescript` missing or older than 7.1, a package list missing or invalid, a failed install, a test file that throws when it loads or registers no test | A config error, exit code 2, no model call |
 
 ### Triage of code tests
 

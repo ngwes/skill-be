@@ -2,31 +2,43 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type {
-  CompilerHost,
-  CompilerOptions,
-  Diagnostic,
-  Extension,
-  ResolvedModuleWithFailedLookupLocations,
-  SourceFile,
-  Symbol as TsSymbol,
-  TypeChecker,
-} from 'typescript';
-import { Option, Try, TryAsync, repeatWhile } from '@ngwes/mini-fp';
+import type * as Ast from 'typescript/ast';
+import type * as Fs from 'typescript/fs';
+import type * as Sync from 'typescript/sync';
+import { Option, Try, TryAsync, repeatWhile, usingAsync } from '@ngwes/mini-fp';
 import { ConfigError } from '../types.js';
 
 /**
- * What the TypeScript presets (typecheck, coverage) share: loading the `typescript` package,
- * compiler options, and reading the exports of a library given as a package name or a source
- * entry.
+ * What the TypeScript presets (typecheck, coverage) and the code tests share: loading the
+ * `typescript` package, starting and ending its compiler process, compiler options, and reading
+ * the exports of a library given as a package name or a source entry.
  */
 
-export type TypeScript = typeof import('typescript');
+/** The modules of the `typescript` package skill-be uses; TypeScript 7.1 exports them. */
+export type TypeScript = {
+  /** The version of the package, as its `package.json` gives it. */
+  version: string;
+  /** The compiler API: a compiler process, its programs, checkers and transpiler. */
+  sync: typeof Sync;
+  /** Syntax kinds, node guards and modifier flags, read without the compiler process. */
+  ast: typeof Ast;
+  /** Virtual files laid over the disk for a program. */
+  fs: typeof Fs;
+};
 
 export type TypescriptDeps = {
   /** Loads the `typescript` package; a fake in tests. */
   loadTypescript?: () => Promise<TypeScript>;
 };
+
+/** A compiler process and the package it comes from; `dispose` ends the process. */
+export type Compiler = { ts: TypeScript; api: Sync.API; dispose(): void };
+
+export type Program = Sync.Program;
+export type Diagnostic = Sync.Diagnostic;
+
+/** The issue that tracks projects on an older TypeScript, named in the version error. */
+const OLDER_TYPESCRIPT_ISSUE = 'https://github.com/ngwes/skill-be/issues/75';
 
 /**
  * The file `typescript` resolves to for a project: from the project `root` first, else from
@@ -51,29 +63,116 @@ export function resolveTypescript(root: string): string | undefined {
 
 /**
  * Loads `typescript` from where {@link resolveTypescript} finds it for `root`. `check` names the
- * preset that needs the package, for the error when it is missing.
+ * preset that needs the package, for the error when it is missing or too old.
+ *
+ * @throws ConfigError when the package cannot be loaded, or is older than 7.1.
  */
 export async function loadTypescript(
   check: string,
   root: string,
   deps: TypescriptDeps,
 ): Promise<TypeScript> {
-  const load = deps.loadTypescript ?? (() => importTypescript(root));
+  const load = deps.loadTypescript ?? (() => importTypescript(check, root));
   return TryAsync.runAsync(load).onFail((error) => {
+    if (error instanceof ConfigError) throw error;
     throw new ConfigError(
-      `the ${check} preset needs the "typescript" package, which could not be loaded ` +
-        `(${(error as Error).message}); install it: npm install --save-dev typescript`,
+      `the ${check} preset needs the "typescript" package, 7.1 or later, which could not be ` +
+        `loaded (${(error as Error).message}); install it: npm install --save-dev typescript`,
     );
   });
 }
 
-async function importTypescript(root: string): Promise<TypeScript> {
+async function importTypescript(check: string, root: string): Promise<TypeScript> {
   const file = resolveTypescript(root);
   if (file === undefined) {
     throw new Error(`"typescript" resolves neither from ${root} nor from skill-be's own install`);
   }
-  // The package is CommonJS: its exports are the default export of the ES module.
-  return ((await import(pathToFileURL(file).href)) as { default: TypeScript }).default;
+  const dir = path.dirname(nearestPackageJson(path.dirname(file)));
+  const version = packageVersion(dir);
+  if (!supported(version)) throw unsupported(check, version, dir);
+  // The package resolves its own exports from its main file.
+  const require = createRequire(file);
+  const load = (specifier: string): Promise<unknown> =>
+    import(pathToFileURL(require.resolve(specifier)).href);
+  const [sync, ast, fs] = await Promise.all([
+    load('typescript/sync'),
+    load('typescript/ast'),
+    load('typescript/fs'),
+  ]);
+  return {
+    version,
+    sync: sync as typeof Sync,
+    ast: ast as typeof Ast,
+    fs: fs as typeof Fs,
+  };
+}
+
+/** The version in the `package.json` of `dir`; `unknown` when it has none. */
+function packageVersion(dir: string): string {
+  const file = path.join(dir, 'package.json');
+  const read = (): unknown =>
+    (JSON.parse(readFileSync(file, 'utf8')) as { version?: unknown }).version;
+  return Try.run(read).match(
+    (version) => (typeof version === 'string' && version !== '' ? version : 'unknown'),
+    () => 'unknown',
+  );
+}
+
+/** Whether skill-be can drive a `typescript` of this version: 7.1 or later. */
+function supported(version: string): boolean {
+  const [major = Number.NaN, minor = Number.NaN] = version
+    .split('.')
+    .map((part) => Number.parseInt(part, 10));
+  return major > 7 || (major === 7 && minor >= 1);
+}
+
+/** What a project can use instead of the preset, for the version error. */
+const WAY_OUT: Record<string, string> = {
+  typecheck: ', check the examples with "checks.typecheck.command" instead',
+  coverage: ', list the API with "checks.coverage.command" instead',
+};
+
+/** The error for a `typescript` older than 7.1, with what to do about it. */
+function unsupported(check: string, version: string, dir: string): ConfigError {
+  return new ConfigError(
+    `the ${check} preset needs TypeScript 7.1 or later, and the "typescript" package found ` +
+      `(${dir}) is ${version}. Update it (npm install --save-dev typescript@latest)` +
+      `${WAY_OUT[check] ?? ''}, or stay on skill-be 2, the last version that works with ` +
+      `TypeScript 5 and 6 (see ${OLDER_TYPESCRIPT_ISSUE})`,
+  );
+}
+
+/**
+ * Loads `typescript` for `check`, starts a compiler process for `root`, runs `use` with it and
+ * ends the process, whether `use` returns or throws.
+ *
+ * @throws ConfigError when `typescript` cannot be loaded, is older than 7.1, or its compiler
+ * does not start.
+ */
+export async function withCompiler<T>(
+  check: string,
+  root: string,
+  deps: TypescriptDeps,
+  use: (compiler: Compiler) => T | Promise<T>,
+): Promise<T> {
+  const compiler = startCompiler(check, root, await loadTypescript(check, root, deps));
+  return usingAsync(compiler, async (open) => use(open));
+}
+
+/**
+ * A compiler process for `root`; the caller ends it with `dispose`.
+ *
+ * @throws ConfigError when the process does not start.
+ */
+export function startCompiler(check: string, root: string, ts: TypeScript): Compiler {
+  const api = Try.run(() => new ts.sync.API({ cwd: toTsPath(path.resolve(root)) })).onFail(
+    (error) => {
+      throw new ConfigError(
+        `the ${check} preset could not start the TypeScript compiler (${(error as Error).message})`,
+      );
+    },
+  );
+  return { ts, api, dispose: () => api.close() };
 }
 
 export type Library = {
@@ -90,12 +189,12 @@ export type Library = {
  * imports declares global names, while every block (whose header always imports or exports) is
  * a module of its own.
  */
-export function compilerOptions(ts: TypeScript): CompilerOptions {
+export function compilerOptions(ts: TypeScript): Sync.CompilerOptions {
   return {
-    target: ts.ScriptTarget.ESNext,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    moduleDetection: ts.ModuleDetectionKind.Legacy,
+    target: ts.sync.ScriptTarget.ESNext,
+    module: ts.sync.ModuleKind.ESNext,
+    moduleResolution: ts.sync.ModuleResolutionKind.Bundler,
+    moduleDetection: ts.sync.ModuleDetectionKind.Legacy,
     lib: ['lib.esnext.d.ts'],
     types: [],
     strict: true,
@@ -117,20 +216,24 @@ export function resolveEntry(file: string, root: string, what: string): Library 
   return { specifier, entry: toTsPath(entry) };
 }
 
-/** The name in the nearest `package.json` up from `dir`; none when it has none or no such file. */
-function packageName(dir: string): Option<string> {
+/** The nearest `package.json` up from `dir`, or where it would be at the top. */
+function nearestPackageJson(dir: string): string {
   const nearest = repeatWhile(
     () => dir,
     (current) =>
       !existsSync(path.join(current, 'package.json')) && path.dirname(current) !== current,
     (current) => path.dirname(current),
   );
-  return Option.from(path.join(nearest, 'package.json'), (file) => !existsSync(file)).bind(
-    (file) =>
-      Try.run(() => (JSON.parse(readFileSync(file, 'utf8')) as { name?: unknown }).name).match(
-        (name) => (typeof name === 'string' && name !== '' ? Option.some(name) : Option.none()),
-        Option.none<string>(),
-      ),
+  return path.join(nearest, 'package.json');
+}
+
+/** The name in the nearest `package.json` up from `dir`; none when it has none or no such file. */
+function packageName(dir: string): Option<string> {
+  return Option.from(nearestPackageJson(dir), (file) => !existsSync(file)).bind((file) =>
+    Try.run(() => (JSON.parse(readFileSync(file, 'utf8')) as { name?: unknown }).name).match(
+      (name) => (typeof name === 'string' && name !== '' ? Option.some(name) : Option.none()),
+      Option.none<string>(),
+    ),
   );
 }
 
@@ -139,57 +242,44 @@ export function toTsPath(file: string): string {
   return file.replace(/\\/g, '/');
 }
 
-export type Host = { compilerHost: CompilerHost; files: Map<string, string> };
-
 /**
- * A compiler host that serves virtual files, parses every other file once, and resolves the
- * library's specifier to its source entry when it is given as a path.
+ * A program of `rootNames`, in which the virtual `files` (name → text) lie over the disk and
+ * the library's specifier resolves to its source entry when it is given as a path.
  */
-export function createHost(
-  ts: TypeScript,
-  options: CompilerOptions,
+export function createProgram(
+  compiler: Compiler,
+  files: ReadonlyMap<string, string>,
+  rootNames: string[],
   library: Option<Library>,
-): Host {
-  const files = new Map<string, string>();
-  const parsed = new Map<string, SourceFile | undefined>();
-  const host = ts.createCompilerHost(options, true);
-  const { fileExists, readFile, getSourceFile } = host;
-
-  host.fileExists = (fileName) => files.has(fileName) || fileExists.call(host, fileName);
-  host.readFile = (fileName) => files.get(fileName) ?? readFile.call(host, fileName);
-  host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
-    const text = files.get(fileName);
-    if (text !== undefined) return ts.createSourceFile(fileName, text, languageVersion, true);
-    if (!parsed.has(fileName)) {
-      const file = getSourceFile.call(host, fileName, languageVersion, onError, shouldCreate);
-      parsed.set(fileName, file);
-    }
-    return parsed.get(fileName);
-  };
-  /** The library's source entry, when it is given as a path. */
-  const entry = library.bind(({ specifier, entry: file }) =>
-    Option.from(file).map((resolvedFileName) => ({ specifier, resolvedFileName })),
-  );
-  host.resolveModuleNameLiterals = (literals, containingFile, redirected, settings) =>
-    literals.map(({ text }) =>
-      entry
-        .filter(({ specifier }) => specifier === text)
-        .match<ResolvedModuleWithFailedLookupLocations>(
-          ({ resolvedFileName }) => {
-            const extension = extensionOf(resolvedFileName);
-            return {
-              resolvedModule: { resolvedFileName, extension, isExternalLibraryImport: false },
-            };
-          },
-          () => ts.resolveModuleName(text, containingFile, settings, host, undefined, redirected),
-        ),
+): Program {
+  const { ts, api } = compiler;
+  const options = compilerOptions(ts);
+  const moduleResolver = library
+    .bind(({ specifier, entry }) =>
+      Option.from(entry).map((resolvedFileName) => ({ specifier, resolvedFileName })),
+    )
+    .map(({ specifier, resolvedFileName }) =>
+      api.createModuleResolver(options, {
+        moduleResolutions: {
+          fallback: 'resolve',
+          entries: [{ moduleName: specifier, result: { resolvedFileName } }],
+        },
+      }),
     );
-  return { compilerHost: host, files };
-}
-
-function extensionOf(fileName: string): Extension {
-  const match = /(\.d\.[cm]?ts|\.[cm]?[jt]sx?)$/.exec(fileName);
-  return (match?.[1] ?? '.ts') as Extension;
+  const snapshot = api.createSnapshot({
+    fileSystem: ts.fs.createFileSystemLayer([...files]),
+    createPrograms: [
+      {
+        rootFiles: rootNames,
+        compilerOptions: options,
+        options: moduleResolver.match(
+          (resolver) => ({ moduleResolver: resolver }),
+          () => ({}),
+        ),
+      },
+    ],
+  });
+  return snapshot.operation.createdPrograms[0];
 }
 
 /**
@@ -198,32 +288,31 @@ function extensionOf(fileName: string): Extension {
  * aliases and reading the members of classes.
  */
 export function libraryExports(
-  ts: TypeScript,
-  host: Host,
-  options: CompilerOptions,
+  compiler: Compiler,
   library: Library,
   virtualDir: string,
   what: string,
-): { checker: TypeChecker; symbols: TsSymbol[] } {
+): { checker: Sync.Checker; symbols: readonly Sync.Symbol[] } {
   const probe = `${virtualDir}/library-probe.ts`;
-  host.files.set(probe, `export * from ${JSON.stringify(library.specifier)};`);
-  const program = ts.createProgram({ rootNames: [probe], options, host: host.compilerHost });
-  const file = program.getSourceFile(probe)!;
-  Option.from(program.getSemanticDiagnostics(file)[0]).onSome((error) => {
+  const files = new Map([[probe, `export * from ${JSON.stringify(library.specifier)};`]]);
+  const program = createProgram(compiler, files, [probe], Option.some(library));
+  Option.from(program.getSemanticDiagnostics(probe)[0]).onSome((error) => {
     throw new ConfigError(
-      `cannot load ${what} "${library.entry ?? library.specifier}": ${format(ts, error)}`,
+      `cannot load ${what} "${library.entry ?? library.specifier}": ${format(compiler.ts, error)}`,
     );
   });
-  const checker = program.getTypeChecker();
-  const symbols = Option.from(checker.getSymbolAtLocation(file)).match(
-    (module) => checker.getExportsOfModule(module),
-    () => [],
-  );
+  const checker = program.getProject().checker;
+  const symbols = Option.from(program.getSourceFile(probe))
+    .bind((file) => Option.from(checker.getSymbolAtLocation(file)))
+    .match(
+      (module) => checker.getExportsOfModule(module),
+      () => [],
+    );
   return { checker, symbols };
 }
 
 function message(ts: TypeScript, diagnostic: Diagnostic): string {
-  return ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').replace(/\n\s*/g, ' ');
+  return ts.sync.flattenDiagnosticMessage(diagnostic, '\n').replace(/\n\s*/g, ' ');
 }
 
 export function format(ts: TypeScript, diagnostic: Diagnostic): string {

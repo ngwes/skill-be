@@ -13,7 +13,7 @@ import { Option, Try, TryAsync } from '@ngwes/mini-fp';
 import { isConfigProblem } from './adapters/index.js';
 import { apiWords, coverage, validateCoverage } from './checks/coverage.js';
 import { typecheckSkill, validateTypecheck } from './checks/typecheck.js';
-import { loadTypescript } from './checks/typescript.js';
+import { withCompiler } from './checks/typescript.js';
 import { syntaxErrors } from './code-tests/compile.js';
 import { contractHints } from './code-tests/hints.js';
 import { readPackageList } from './code-tests/packages.js';
@@ -411,15 +411,17 @@ async function parseCodeTests(
   show: (file: string) => string,
 ): Promise<ChecksOutcome> {
   if (!suites.some(hasContracts)) return { lines: [], blockers: [] };
-  const ts = await loadTypescript('code tests', config.root, {});
   const files = [...new Set(suites.flatMap((suite) => suite.codeFiles))].filter((file) =>
     file.endsWith('.ts'),
   );
-  const problems: string[] = [];
-  for (const file of files) {
-    const errors = syntaxErrors(ts, await readFile(file, 'utf8'), file);
-    problems.push(...errors.map(({ line, message }) => `${show(file)}:${line}: ${message}`));
-  }
+  const problems = await withCompiler('code tests', config.root, {}, async (compiler) => {
+    const found: string[] = [];
+    for (const file of files) {
+      const errors = syntaxErrors(compiler, await readFile(file, 'utf8'), file);
+      found.push(...errors.map(({ line, message }) => `${show(file)}:${line}: ${message}`));
+    }
+    return found;
+  });
   if (problems.length === 0) {
     return { lines: [`code tests: ${files.length} test file(s) parse`], blockers: [] };
   }
